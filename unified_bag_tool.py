@@ -642,9 +642,11 @@ class GoEnvironmentSetupThread(QThread):
         self.log_signal.emit("\n正在安装Go...")
         try:
             if platform == "windows":
-                install_dir = Path("C:/Go")
+                # [BUGFIX] install_dir 应为解压目标目录本身，而非其父目录
+                # Go zip 解压后会在目标目录下生成 go/ 子目录，所以解压到 C:/ 后 go 实际位于 C:/go
+                install_dir = Path("C:/")
                 with zipfile.ZipFile(download_path, 'r') as zf:
-                    zf.extractall(install_dir.parent)
+                    zf.extractall(install_dir)
             else:
                 install_dir = Path("/usr/local")
                 with tarfile.open(download_path, 'r:gz') as tf:
@@ -698,6 +700,17 @@ class GoEnvironmentSetupThread(QThread):
             extracted_dir = Path(self.temp_dir) / f"upx-{upx_version}-amd64_{platform_map.get(platform, 'linux')}"
             if not extracted_dir.exists():
                 extracted_dir = Path(self.temp_dir) / f"upx-{upx_version}-win64"
+            # [BUGFIX] Windows 版 UPX zip 解压后的目录名是 upx-{version}（无平台后缀），
+            # 之前两个 fallback 都不匹配，导致 Windows 安装 UPX 时找不到可执行文件
+            if not extracted_dir.exists():
+                extracted_dir = Path(self.temp_dir) / f"upx-{upx_version}"
+            if not extracted_dir.exists():
+                # 最后兜底：在 temp_dir 下查找包含 upx 可执行文件的目录
+                exe_name = "upx.exe" if sys.platform == 'win32' else "upx"
+                for sub in Path(self.temp_dir).iterdir():
+                    if sub.is_dir() and (sub / exe_name).exists():
+                        extracted_dir = sub
+                        break
 
             exe_name = "upx.exe" if sys.platform == 'win32' else "upx"
             src_exe = extracted_dir / exe_name
@@ -1986,8 +1999,10 @@ class UnifiedPackagerGUI(QMainWindow):
             return
         project_path = Path(self.java_project_dir)
         found_classes = []
+        scanned_files = set()  # [BUGFIX] 防止同一文件被多次扫描
 
-        # 扫描 src/main/java 下的 .java 文件
+        # 优先级：src/main/java > src（避免 src 重复扫描 src/main/java 下的文件，
+        # 导致同一类被推算出错误的全限定类名，例如 main.java.com.example.Main）
         src_dirs = [
             project_path / "src" / "main" / "java",
             project_path / "src",
@@ -1996,12 +2011,18 @@ class UnifiedPackagerGUI(QMainWindow):
             if not src_dir.exists():
                 continue
             for java_file in src_dir.rglob("*.java"):
+                # 跳过已被更具体的 src_dir 扫描过的文件
+                if java_file in scanned_files:
+                    continue
+                scanned_files.add(java_file)
                 try:
                     content = java_file.read_text(encoding='utf-8', errors='ignore')
                     if 'public static void main' in content:
                         # 推算全限定类名
                         rel = java_file.relative_to(src_dir)
                         class_name = str(rel.with_suffix('')).replace(os.sep, '.')
+                        # 去掉 Windows 路径分隔符的残留
+                        class_name = class_name.replace('/', '.')
                         found_classes.append(class_name)
                 except Exception:
                     pass
@@ -2288,6 +2309,7 @@ class UnifiedPackagerGUI(QMainWindow):
         ]
 
         for source in mirrors:
+            process = None  # [BUGFIX] 预初始化，避免 Popen 抛异常时 process 未定义
             try:
                 cmd = [
                     sys.executable, "-m", "pip", "install",
@@ -2321,8 +2343,10 @@ class UnifiedPackagerGUI(QMainWindow):
                 self.log_signal.dialog_log_signal.emit(
                     f"  {source['name']}出错: {str(e)}，尝试下一个..."
                 )
+                # [BUGFIX] 之前直接访问 process.poll()，若 Popen 抛异常则 process 未定义，
+                # 触发 NameError（被外层 except 吞掉，但残留的子进程可能仍在运行）
                 try:
-                    if process.poll() is None:
+                    if process is not None and process.poll() is None:
                         process.kill()
                 except Exception:
                     pass
@@ -2539,9 +2563,13 @@ class UnifiedPackagerGUI(QMainWindow):
             self._run_command(cmd, source_dir, timeout=600)
 
             # 检查输出
-            dist_dir = source_dir / "dist"
+            # [BUGFIX] 由于已指定 --distpath=output_dir/dist，优先在 output_dir/dist 查找；
+            # 兼容旧路径 source_dir/dist 作为兜底
+            dist_dir = output_dir / "dist"
             if not dist_dir.exists():
-                # 尝试 output_dir
+                dist_dir = source_dir / "dist"
+            if not dist_dir.exists():
+                # 最后兜底：output_dir 自身
                 dist_dir = output_dir
 
             exe_name = original_name + (".exe" if sys.platform == 'win32' else "")
@@ -2555,10 +2583,12 @@ class UnifiedPackagerGUI(QMainWindow):
                         break
 
             if exe_path.exists():
-                # 如果指定了输出目录，复制过去
+                # 如果指定了输出目录，复制到 output_dir 根目录（用户期望 exe 直接在 output_dir 下）
                 if self._snap_output_dir and os.path.isdir(self._snap_output_dir):
                     dest = output_dir / exe_path.name
-                    shutil.copy2(exe_path, dest)
+                    # 避免源与目标相同导致 copy2 异常
+                    if dest.resolve() != exe_path.resolve():
+                        shutil.copy2(exe_path, dest)
                     final_output_str = str(dest)
                 else:
                     final_output_str = str(exe_path)
@@ -2569,7 +2599,9 @@ class UnifiedPackagerGUI(QMainWindow):
                 self.log(f"  输出文件: {final_output_str}")
                 self.log(f"  文件大小: {size_mb:.2f} MB")
                 pack_success = True
-                self._last_output_dir = str(exe_path.parent)
+                # [BUGFIX] 「打开输出目录」应指向最终输出文件所在目录，
+                # 而非中间的 dist 目录，否则用户点击后看到的不是真正的输出位置
+                self._last_output_dir = str(Path(final_output_str).parent)
             else:
                 error_msg = "打包完成但未找到输出文件，请检查日志"
                 self.log(f"✗ {error_msg}", "ERROR")
@@ -2605,14 +2637,21 @@ class UnifiedPackagerGUI(QMainWindow):
 
     def _build_pyinstaller_cmd(self, py_file, output_dir, work_dir,
                                 original_name, auto_hidden=None):
+        # [BUGFIX] 重新加入 --distpath / --workpath / --specpath，
+        # 这些参数在合并到 unified_bag_tool.py 时丢失了（相比 bag(python).py 的回归）。
+        # 缺失会导致：
+        #   1. PyInstaller 总是把产物输出到 <work_dir>/dist，忽略用户指定的 output_dir
+        #   2. build/ 与 *.spec 落在 source_dir，可能与用户源码冲突
+        dist_path = output_dir / 'dist'
         cmd = [
             sys.executable, "-m", "PyInstaller",
             "--noconfirm",
+            "--onefile",
             f"--name={original_name}",
+            f"--distpath={dist_path}",
+            f"--workpath={work_dir / 'build'}",
+            f"--specpath={work_dir}",
         ]
-
-        # 单文件模式
-        cmd.append("--onefile")
 
         # hidden-imports
         if auto_hidden:
@@ -2777,7 +2816,10 @@ class UnifiedPackagerGUI(QMainWindow):
             cmd.extend(["-o", str(output_file)])
 
             # 主文件
-            main_file = self._snap_go_main_file or "main.go"
+            # [BUGFIX] 当用户未指定主文件时，应使用 "." 构建当前目录的包
+            # （参考 bag(go).py 原始实现），而不是假定 "main.go" 存在。
+            # 否则在没有 main.go 的项目（如多文件包、入口为其他名称）中会编译失败。
+            main_file = self._snap_go_main_file or "."
             cmd.append(main_file)
 
             self.log(f">>> 开始编译: {' '.join(cmd)}")
